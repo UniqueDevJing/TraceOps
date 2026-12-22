@@ -1,0 +1,218 @@
+"""FastAPI control plane for TraceOps alert ingestion, Fault Arena, RCA, and HITL."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from ..agent.engine import decide_approval, investigate_incident
+from ..arena.scenarios import get_scenario, list_scenarios
+from ..ingest.correlator import ingest_alert, normalize_alertmanager_payload
+from ..models import AuditEntry, Incident, RunMode
+from ..store.db import TraceOpsStore
+from ..tools.mcp_tools import ReadOnlyToolbox
+
+app = FastAPI(
+    title="TraceOps",
+    version="0.1.0",
+    description=(
+        "Event-driven AI SRE incident investigation agent with alert correlation, "
+        "budgeted read-only MCP tools, PAVE causal verification, and HITL approvals."
+    ),
+)
+
+_STORE: TraceOpsStore | None = None
+_STATIC_INDEX = Path(__file__).resolve().parent.parent / "static" / "index.html"
+
+
+def get_store() -> TraceOpsStore:
+    global _STORE
+    if _STORE is None:
+        _STORE = TraceOpsStore()
+    return _STORE
+
+
+def reset_store(db_path: str | Path | None = None) -> TraceOpsStore:
+    global _STORE
+    if _STORE is not None:
+        _STORE.close()
+    _STORE = TraceOpsStore(db_path)
+    return _STORE
+
+
+class InjectRequest(BaseModel):
+    mode: RunMode = "auto"
+
+
+class DecideRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    actor: str = "oncall-engineer"
+    comment: str = ""
+
+
+@app.get("/", include_in_schema=False)
+async def console_ui() -> FileResponse:
+    return FileResponse(_STATIC_INDEX, media_type="text/html")
+
+
+@app.get("/health")
+async def health() -> dict[str, str | int]:
+    return {
+        "status": "ok",
+        "service": "traceops",
+        "version": "0.1.0",
+        "incidents": get_store().count_incidents(),
+    }
+
+
+@app.get("/tools")
+async def list_tools() -> list[dict[str, Any]]:
+    return ReadOnlyToolbox.list_tools()
+
+
+@app.get("/arena/scenarios")
+async def arena_scenarios() -> list[dict[str, Any]]:
+    return [
+        {
+            "scenario_id": s.scenario_id,
+            "title": s.title,
+            "description": s.description,
+            "alert_service": s.alert_service,
+            "alert_name": s.alert_name,
+            "severity": s.severity,
+            "tags": s.tags,
+        }
+        for s in list_scenarios()
+    ]
+
+
+@app.post("/arena/inject/{scenario_id}", response_model=Incident)
+async def inject_scenario(scenario_id: str, req: InjectRequest | None = None) -> Incident:
+    scenario = get_scenario(scenario_id)
+    if scenario is None:
+        raise HTTPException(status_code=404, detail=f"Unknown scenario: {scenario_id}")
+    mode: RunMode = req.mode if req is not None else "auto"
+    store = get_store()
+    incident, _dedup = ingest_alert(store, scenario.to_alert())
+    try:
+        return await investigate_incident(store, incident, mode=mode)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/webhooks/alertmanager")
+async def alertmanager_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        events = normalize_alertmanager_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    store = get_store()
+    results = []
+    for alert in events:
+        inc, deduplicated = ingest_alert(store, alert)
+        results.append(
+            {
+                "incident_id": inc.incident_id,
+                "service": inc.service,
+                "alert_count": inc.alert_count,
+                "deduplicated": deduplicated,
+            }
+        )
+    return {"received": len(events), "incidents": results}
+
+
+@app.get("/incidents", response_model=list[Incident])
+async def list_incidents(
+    limit: int = Query(default=50, ge=1, le=500),
+    status: str | None = None,
+    service: str | None = None,
+) -> list[Incident]:
+    return get_store().list_incidents(limit=limit, status=status, service=service)
+
+
+@app.get("/incidents/{incident_id}", response_model=Incident)
+async def get_incident(incident_id: str) -> Incident:
+    inc = get_store().get_incident(incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident not found: {incident_id}")
+    return inc
+
+
+@app.get("/incidents/{incident_id}/audit", response_model=list[AuditEntry])
+async def get_incident_audit(incident_id: str) -> list[AuditEntry]:
+    return get_store().list_audit(incident_id=incident_id)
+
+
+@app.post("/incidents/{incident_id}/tickets/{ticket_id}/decide", response_model=Incident)
+async def decide_ticket(incident_id: str, ticket_id: str, req: DecideRequest) -> Incident:
+    try:
+        return decide_approval(
+            get_store(),
+            incident_id,
+            ticket_id,
+            decision=req.decision,
+            actor=req.actor,
+            comment=req.comment,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/eval/arena")
+async def eval_arena(mode: RunMode = "deterministic") -> dict[str, Any]:
+    """Run AIOpsLab-style benchmark across all built-in fault scenarios."""
+    temp_store = TraceOpsStore(":memory:")
+    try:
+        rows: list[dict[str, Any]] = []
+        root_hits = 0
+        cat_hits = 0
+        causal_hits = 0
+        ev_covered = 0
+        total_ms = 0.0
+        for scenario in list_scenarios():
+            inc, _ = ingest_alert(temp_store, scenario.to_alert())
+            done = await investigate_incident(temp_store, inc, mode=mode)
+            rep = done.report
+            assert rep is not None
+            r_ok = rep.root_cause_service == scenario.expected_root_cause_service
+            c_ok = rep.root_cause_category == scenario.expected_category
+            p_ok = rep.causality_verified
+            e_ok = len(rep.evidence) > 0
+            root_hits += int(r_ok)
+            cat_hits += int(c_ok)
+            causal_hits += int(p_ok)
+            ev_covered += int(e_ok)
+            total_ms += rep.duration_ms
+            rows.append(
+                {
+                    "scenario_id": scenario.scenario_id,
+                    "expected_root": scenario.expected_root_cause_service,
+                    "predicted_root": rep.root_cause_service,
+                    "root_match": r_ok,
+                    "expected_category": scenario.expected_category,
+                    "predicted_category": rep.root_cause_category,
+                    "category_match": c_ok,
+                    "causality_verified": p_ok,
+                    "evidence_count": len(rep.evidence),
+                    "execution_mode": rep.execution_mode,
+                    "duration_ms": rep.duration_ms,
+                }
+            )
+        n = len(rows) or 1
+        return {
+            "total_scenarios": len(rows),
+            "top1_root_accuracy": round(root_hits / n, 4),
+            "category_accuracy": round(cat_hits / n, 4),
+            "causal_verification_rate": round(causal_hits / n, 4),
+            "evidence_coverage": round(ev_covered / n, 4),
+            "avg_mtti_ms": round(total_ms / n, 2),
+            "details": rows,
+        }
+    finally:
+        temp_store.close()

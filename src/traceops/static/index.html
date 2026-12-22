@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceOps — AI SRE Console</title>
+  <style>
+    :root {
+      --bg: #0b0d12; --surface: #12161f; --surface-2: #181e2a; --border: #252c3b;
+      --text: #e6ebf5; --muted: #8b95ab; --accent: #3b82f6;
+      --ok: #22c55e; --ok-bg: rgba(34,197,94,0.12);
+      --bad: #ef4444; --bad-bg: rgba(239,68,68,0.12);
+      --warn: #f59e0b; --warn-bg: rgba(245,158,11,0.12);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--surface);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+    .logo {
+      width: 26px; height: 26px; border-radius: 6px; background: var(--accent);
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    }
+    .pill {
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-family: var(--mono);
+      border: 1px solid var(--border); color: var(--muted);
+    }
+    main { max-width: 1280px; margin: 0 auto; padding: 18px 20px; display: grid; gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
+    .panel {
+      border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden;
+    }
+    .panel-h {
+      padding: 10px 14px; font-size: 12px; font-weight: 600; color: var(--muted);
+      border-bottom: 1px solid var(--border); background: var(--surface-2);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .panel-b { padding: 12px 14px; display: grid; gap: 10px; }
+    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .kpi { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); padding: 12px 14px; }
+    .kpi-l { font-size: 11px; color: var(--muted); }
+    .kpi-v { font-size: 20px; font-weight: 600; font-family: var(--mono); margin-top: 4px; }
+    button {
+      cursor: pointer; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); padding: 6px 11px; font-size: 12px;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+    button.ok { background: var(--ok-bg); border-color: rgba(34,197,94,0.4); color: var(--ok); }
+    button.bad { background: var(--bad-bg); border-color: rgba(239,68,68,0.4); color: var(--bad); }
+    select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+    .badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; font-family: var(--mono); }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); }
+    .badge.bad { background: var(--bad-bg); color: var(--bad); }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); }
+    .inc-item {
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface-2); cursor: pointer; display: grid; gap: 4px;
+    }
+    .inc-item.active { border-color: var(--accent); }
+    .mono { font-family: var(--mono); font-size: 11px; }
+    .ev-row, .step-row {
+      padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+      background: var(--bg); display: grid; gap: 3px; font-size: 12px;
+    }
+    .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .node {
+      padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--surface-2); font-family: var(--mono); font-size: 12px;
+    }
+    .node.root { border-color: rgba(239,68,68,0.5); color: var(--bad); background: var(--bad-bg); }
+    .ticket {
+      border: 1px solid rgba(245,158,11,0.4); background: rgba(245,158,11,0.06);
+      border-radius: 8px; padding: 12px; display: grid; gap: 8px;
+    }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">TO</span>
+      <span>TraceOps</span>
+      <span id="mode-pill" class="pill">MODE: auto</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <select id="mode-select">
+        <option value="auto">auto (LLM + fallback)</option>
+        <option value="deterministic">deterministic (offline)</option>
+        <option value="llm">llm (strict)</option>
+      </select>
+      <button id="bench-btn">Run Arena Benchmark</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-l">Top-1 RCA Accuracy</div><div id="kpi-acc" class="kpi-v">—</div></div>
+      <div class="kpi"><div class="kpi-l">PAVE Causal Verified</div><div id="kpi-causal" class="kpi-v">—</div></div>
+      <div class="kpi"><div class="kpi-l">Evidence Coverage</div><div id="kpi-ev" class="kpi-v">—</div></div>
+      <div class="kpi"><div class="kpi-l">Avg MTTI</div><div id="kpi-mtti" class="kpi-v">—</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-h"><span>Fault Arena — One-Click Incident Injection</span><span class="mono">Read-only MCP tools + HITL gate</span></div>
+      <div class="panel-b" id="arena-buttons" style="display:flex;flex-wrap:wrap;gap:8px"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-h"><span>Incidents</span><span id="inc-count" class="mono">0</span></div>
+        <div class="panel-b" id="inc-list"><span class="mono" style="color:var(--muted)">Inject a scenario above to start.</span></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h"><span>Investigation Detail & HITL</span><span id="det-status" class="mono">—</span></div>
+        <div class="panel-b" id="det-body"><span class="mono" style="color:var(--muted)">Select an incident.</span></div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    let incidents = [];
+    let activeId = null;
+
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+      return r.json();
+    }
+
+    $('mode-select').addEventListener('change', () => {
+      $('mode-pill').textContent = `MODE: ${$('mode-select').value}`;
+    });
+
+    async function loadArena() {
+      const list = await api('arena/scenarios');
+      $('arena-buttons').innerHTML = list.map(s =>
+        `<button class="primary" data-s="${esc(s.scenario_id)}">⚡ ${esc(s.title)}</button>`
+      ).join('');
+      $('arena-buttons').querySelectorAll('button').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const inc = await api(`arena/inject/${btn.dataset.s}`, {
+              method: 'POST', headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({ mode: $('mode-select').value }),
+            });
+            activeId = inc.incident_id;
+            await refreshIncidents();
+          } finally { btn.disabled = false; }
+        });
+      });
+    }
+
+    async function runBench() {
+      const r = await api(`eval/arena?mode=deterministic`);
+      $('kpi-acc').textContent = `${(r.top1_root_accuracy * 100).toFixed(0)}%`;
+      $('kpi-causal').textContent = `${(r.causal_verification_rate * 100).toFixed(0)}%`;
+      $('kpi-ev').textContent = `${(r.evidence_coverage * 100).toFixed(0)}%`;
+      $('kpi-mtti').textContent = `${r.avg_mtti_ms}ms`;
+    }
+
+    $('bench-btn').addEventListener('click', runBench);
+
+    function statusBadge(st) {
+      if (st === 'resolved') return '<span class="badge ok">resolved</span>';
+      if (st === 'rejected') return '<span class="badge bad">rejected</span>';
+      if (st === 'pending_approval') return '<span class="badge warn">pending_approval</span>';
+      return `<span class="badge">${esc(st)}</span>`;
+    }
+
+    async function refreshIncidents() {
+      incidents = await api('incidents?limit=30');
+      $('inc-count').textContent = `${incidents.length}`;
+      if (!incidents.length) return;
+      if (!activeId) activeId = incidents[0].incident_id;
+      $('inc-list').innerHTML = incidents.map(i => `
+        <div class="inc-item ${i.incident_id === activeId ? 'active' : ''}" data-id="${esc(i.incident_id)}">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:12px">${esc(i.title)}</strong>${statusBadge(i.status)}
+          </div>
+          <div class="mono" style="color:var(--muted)">${esc(i.incident_id)} · alerts=${i.alert_count} · sev=${esc(i.severity)}</div>
+        </div>
+      `).join('');
+      $('inc-list').querySelectorAll('.inc-item').forEach(el => {
+        el.addEventListener('click', () => { activeId = el.dataset.id; refreshIncidents(); });
+      });
+      renderDetail(incidents.find(i => i.incident_id === activeId));
+    }
+
+    function renderDetail(inc) {
+      if (!inc || !inc.report) { $('det-status').textContent = '—'; return; }
+      const r = inc.report;
+      $('det-status').textContent = `mode=${r.execution_mode} · conf=${(r.confidence*100).toFixed(0)}% · ${r.duration_ms}ms`;
+      const chain = r.causal_chain.map((l, idx) =>
+        `${idx === 0 ? `<span class="node root">${esc(l.source_service)}</span>` : ''}
+         <span class="mono" style="color:var(--muted)">→ ${l.time_ordered && l.topology_connected ? '✓' : '?'}</span>
+         <span class="node">${esc(l.target_service)}</span>`
+      ).join('');
+      const tickets = (inc.approval_tickets || []).map(t => `
+        <div class="ticket">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>HITL Approval: ${esc(t.action.title)}</strong>
+            <span class="badge ${t.status === 'approved' ? 'ok' : (t.status === 'rejected' ? 'bad' : 'warn')}">${esc(t.status)}</span>
+          </div>
+          <div class="mono" style="color:var(--muted)">risk=${esc(t.action.risk_level)} · ${esc(t.action.command_preview)}</div>
+          <div style="font-size:12px">${esc(t.action.reason)}</div>
+          ${t.status === 'pending' ? `
+            <div style="display:flex;gap:8px">
+              <button class="ok" onclick="decide('${esc(inc.incident_id)}','${esc(t.ticket_id)}','approved')">Approve Action</button>
+              <button class="bad" onclick="decide('${esc(inc.incident_id)}','${esc(t.ticket_id)}','rejected')">Reject</button>
+            </div>` : `<div class="mono" style="color:var(--muted)">decided by ${esc(t.decided_by)} at ${esc(t.decided_at)}</div>`}
+        </div>
+      `).join('');
+      const ev = r.evidence.map(e => `
+        <div class="ev-row">
+          <div class="mono" style="color:var(--accent)">[${esc(e.evidence_id)}] ${esc(e.kind)} · ${esc(e.service)} · ${esc(e.location)} · ${esc(e.timestamp)}</div>
+          <div>${esc(e.excerpt)}</div>
+        </div>
+      `).join('');
+      const steps = r.steps.map(s => `
+        <div class="step-row">
+          <div class="mono">#${s.step_index} ${esc(s.tool_name)} · ${esc(s.summary)} · ${s.latency_ms}ms · chars=${s.returned_chars}/${s.raw_chars}${s.redacted_count ? ` · redacted=${s.redacted_count}` : ''}</div>
+        </div>
+      `).join('');
+      $('det-body').innerHTML = `
+        <div style="font-size:13px">${esc(r.summary)}</div>
+        ${r.fallback_reason ? `<div class="mono" style="color:var(--warn)">fallback: ${esc(r.fallback_reason)}</div>` : ''}
+        <div><div class="kpi-l" style="margin-bottom:6px">PAVE Causal Propagation Chain (verified=${r.causality_verified})</div><div class="chain">${chain}</div></div>
+        ${tickets}
+        <div><div class="kpi-l" style="margin-bottom:6px">Verified Evidence (${r.evidence.length})</div><div style="display:grid;gap:6px">${ev}</div></div>
+        <div><div class="kpi-l" style="margin-bottom:6px">Read-Only MCP Tool Waterfall</div><div style="display:grid;gap:5px">${steps}</div></div>
+      `;
+    }
+
+    window.decide = async (incId, ticketId, decision) => {
+      await api(`incidents/${incId}/tickets/${ticketId}/decide`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ decision, actor: 'oncall-engineer' }),
+      });
+      await refreshIncidents();
+    };
+
+    loadArena().then(runBench).then(refreshIncidents);
+  </script>
+</body>
+</html>
