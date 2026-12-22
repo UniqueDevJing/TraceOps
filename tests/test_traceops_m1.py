@@ -105,7 +105,7 @@ def test_api_inject_decide_audit_and_benchmark(
 
     assert client.get("/health").json()["status"] == "ok"
     assert len(client.get("/tools").json()) == 5
-    assert len(client.get("/arena/scenarios").json()) == 4
+    assert len(client.get("/arena/scenarios").json()) == 10
 
     inj = client.post("/arena/inject/downstream_timeout_cascade", json={"mode": "deterministic"})
     assert inj.status_code == 200
@@ -133,7 +133,7 @@ def test_api_inject_decide_audit_and_benchmark(
     assert any(a["event_type"] == "approval_approved" for a in audit)
 
     bench = client.get("/eval/arena").json()
-    assert bench["total_scenarios"] == 4
+    assert bench["total_scenarios"] == 10
     assert bench["top1_root_accuracy"] == pytest.approx(1.0)
     assert bench["causal_verification_rate"] == pytest.approx(1.0)
     assert bench["evidence_coverage"] == pytest.approx(1.0)
