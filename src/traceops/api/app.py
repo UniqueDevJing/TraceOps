@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -19,14 +19,15 @@ from ..models import AuditEntry, Incident, RunMode
 from ..store.db import TraceOpsStore
 from ..store.runbook import RunbookStore
 from ..tools.mcp_tools import ReadOnlyToolbox
+from .auth import verify_admin_token, verify_webhook_signature
 
 app = FastAPI(
     title="TraceOps",
-    version="0.2.5",
+    version="0.4.0",
     description=(
         "Event-driven AI SRE incident investigation agent with alert correlation, "
-        "TelemetryProvider abstraction, async SSE streaming, budgeted read-only MCP tools, "
-        "PAVE causal verification, and HITL approvals."
+        "TelemetryProvider abstraction, async SSE streaming, parallel hypothesis gathering, "
+        "budgeted read-only MCP tools, PAVE causal verification, and HITL approvals."
     ),
 )
 
@@ -123,7 +124,7 @@ async def health() -> dict[str, str | int]:
     return {
         "status": "ok",
         "service": "traceops",
-        "version": "0.2.5",
+        "version": "0.4.0",
         "incidents": get_store().count_incidents(),
     }
 
@@ -171,6 +172,7 @@ async def inject_scenario(scenario_id: str, req: InjectRequest | None = None) ->
 
 @app.post("/webhooks/alertmanager")
 async def alertmanager_webhook(
+    request: Request,
     payload: dict[str, Any],
     response: Response,
     background_tasks: BackgroundTasks,
@@ -178,6 +180,7 @@ async def alertmanager_webhook(
     sync: bool = False,
     mode: RunMode = "auto",
 ) -> dict[str, Any]:
+    await verify_webhook_signature(request)
     try:
         events = normalize_alertmanager_payload(payload)
     except ValueError as exc:
@@ -253,7 +256,13 @@ async def get_incident_audit(incident_id: str) -> list[AuditEntry]:
 
 
 @app.post("/incidents/{incident_id}/tickets/{ticket_id}/decide", response_model=Incident)
-async def decide_ticket(incident_id: str, ticket_id: str, req: DecideRequest) -> Incident:
+async def decide_ticket(
+    request: Request,
+    incident_id: str,
+    ticket_id: str,
+    req: DecideRequest,
+) -> Incident:
+    verify_admin_token(request)
     try:
         return decide_approval(
             get_store(),
@@ -304,6 +313,7 @@ async def eval_arena(mode: RunMode = "deterministic") -> dict[str, Any]:
         root_hits = 0
         cat_hits = 0
         causal_hits = 0
+        grounding_hits = 0
         ev_covered = 0
         total_ms = 0.0
         for scenario in list_scenarios():
@@ -314,10 +324,12 @@ async def eval_arena(mode: RunMode = "deterministic") -> dict[str, Any]:
             r_ok = rep.root_cause_service == scenario.expected_root_cause_service
             c_ok = rep.root_cause_category == scenario.expected_category
             p_ok = rep.causality_verified
+            g_ok = rep.citations_grounded
             e_ok = len(rep.evidence) > 0
             root_hits += int(r_ok)
             cat_hits += int(c_ok)
             causal_hits += int(p_ok)
+            grounding_hits += int(g_ok)
             ev_covered += int(e_ok)
             total_ms += rep.duration_ms
             rows.append(
@@ -330,6 +342,7 @@ async def eval_arena(mode: RunMode = "deterministic") -> dict[str, Any]:
                     "predicted_category": rep.root_cause_category,
                     "category_match": c_ok,
                     "causality_verified": p_ok,
+                    "citations_grounded": g_ok,
                     "evidence_count": len(rep.evidence),
                     "execution_mode": rep.execution_mode,
                     "duration_ms": rep.duration_ms,
@@ -341,6 +354,7 @@ async def eval_arena(mode: RunMode = "deterministic") -> dict[str, Any]:
             "top1_root_accuracy": round(root_hits / n, 4),
             "category_accuracy": round(cat_hits / n, 4),
             "causal_verification_rate": round(causal_hits / n, 4),
+            "citation_grounding_rate": round(grounding_hits / n, 4),
             "evidence_coverage": round(ev_covered / n, 4),
             "avg_mtti_ms": round(total_ms / n, 2),
             "details": rows,

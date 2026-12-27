@@ -21,6 +21,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         try:
             hits = 0
             causal = 0
+            grounded = 0
             rows = []
             for scenario in list_scenarios():
                 inc, _ = ingest_alert(store, scenario.to_alert())
@@ -30,6 +31,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 ok = rep.root_cause_service == scenario.expected_root_cause_service
                 hits += int(ok)
                 causal += int(rep.causality_verified)
+                grounded += int(rep.citations_grounded)
                 rows.append(
                     {
                         "scenario": scenario.scenario_id,
@@ -37,6 +39,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                         "predicted": rep.root_cause_service,
                         "match": ok,
                         "causal_verified": rep.causality_verified,
+                        "citations_grounded": rep.citations_grounded,
                         "mode": rep.execution_mode,
                         "mtti_ms": rep.duration_ms,
                     }
@@ -46,6 +49,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 "total": len(rows),
                 "top1_accuracy": round(hits / total, 4),
                 "causal_rate": round(causal / total, 4),
+                "grounding_rate": round(grounded / total, 4),
                 "rows": rows,
             }
         finally:
@@ -53,7 +57,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     result = asyncio.run(_run())
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0 if result["top1_accuracy"] == 1.0 else 1
+    passed = (
+        float(result["top1_accuracy"]) >= args.min_accuracy
+        and float(result["causal_rate"]) >= args.min_causal_rate
+        and float(result["grounding_rate"]) >= args.min_grounding_rate
+    )
+    return 0 if passed else 1
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -71,6 +80,9 @@ def main(argv: list[str] | None = None) -> int:
         choices=["auto", "deterministic", "llm"],
         default="deterministic",
     )
+    p_bench.add_argument("--min-accuracy", type=float, default=1.0)
+    p_bench.add_argument("--min-causal-rate", type=float, default=1.0)
+    p_bench.add_argument("--min-grounding-rate", type=float, default=1.0)
     p_bench.set_defaults(func=_cmd_bench)
 
     p_serve = sub.add_parser("serve", help="Start TraceOps FastAPI server and console")

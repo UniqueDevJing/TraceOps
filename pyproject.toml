@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "traceops"
-version = "0.1.0"
+version = "0.4.0"
 description = "Event-driven AI SRE incident investigation agent with alert correlation, budgeted read-only MCP tools, PAVE causal verification, and HITL approvals."
 readme = "README.md"
 requires-python = ">=3.11"
