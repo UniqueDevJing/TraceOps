@@ -12,7 +12,7 @@ RUN groupadd --gid 10001 traceops && \
 
 WORKDIR /app
 COPY requirements.txt pyproject.toml README.md LICENSE ./
-RUN pip install --no-cache-dir --only-binary :all: -r requirements.txt
+RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.txt
 COPY src ./src
 
 USER traceops
