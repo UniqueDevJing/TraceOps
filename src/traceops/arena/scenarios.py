@@ -438,6 +438,449 @@ SCENARIOS: dict[str, FaultScenario] = {
         },
         tags=["config_drift", "auth"],
     ),
+    "dns_resolution_failure": FaultScenario(
+        scenario_id="dns_resolution_failure",
+        title="CoreDNS Resolution Flap Across Services",
+        description="coredns pod restarts caused DNS lookup failures in user-service and gateway.",
+        alert_service="api-gateway",
+        alert_name="UpstreamDNSFailures",
+        severity="critical",
+        alert_summary="api-gateway and user-service failing with EAI_AGAIN / DNS timeout",
+        expected_root_cause_service="coredns",
+        expected_category="dns_failure",
+        topology_edges=[
+            ("api-gateway", "user-service"),
+            ("user-service", "coredns"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:01:05Z",
+                "service": "coredns",
+                "level": "ERROR",
+                "line": "coredns.log:144",
+                "msg": "DNS plugin error: i/o timeout forwarding query for user-service.svc.local",
+            },
+            {
+                "ts": "2026-12-22T03:01:28Z",
+                "service": "user-service",
+                "level": "ERROR",
+                "line": "user.log:512",
+                "msg": "UnknownHostException / EAI_AGAIN resolving postgres-users.internal",
+            },
+            {
+                "ts": "2026-12-22T03:01:55Z",
+                "service": "api-gateway",
+                "level": "ERROR",
+                "line": "gateway.log:2104",
+                "msg": "502 Bad Gateway calling user-service",
+            },
+        ],
+        metrics=[
+            {
+                "service": "coredns",
+                "metric": "dns_error_rate_pct",
+                "baseline": 0.05,
+                "current": 38.4,
+                "first_anomaly_ts": "2026-12-22T03:01:00Z",
+                "anomaly": True,
+            },
+            {
+                "service": "user-service",
+                "metric": "http_5xx_rate_pct",
+                "baseline": 0.1,
+                "current": 29.0,
+                "first_anomaly_ts": "2026-12-22T03:01:25Z",
+                "anomaly": True,
+            },
+            {
+                "service": "api-gateway",
+                "metric": "http_5xx_rate_pct",
+                "baseline": 0.2,
+                "current": 19.6,
+                "first_anomaly_ts": "2026-12-22T03:01:50Z",
+                "anomaly": True,
+            },
+        ],
+        traces=[
+            {
+                "trace_id": "tr-5005",
+                "service": "coredns",
+                "span": "dns.lookup",
+                "ts": "2026-12-22T03:01:05Z",
+                "status": "ERROR",
+                "duration_ms": 2001.0,
+                "note": "DNS lookup timeout",
+            }
+        ],
+        git_diffs=[],
+        runbook_hint="Check CoreDNS replica health and NodeLocal DNSCache before restarting apps.",
+        remediation={
+            "action_type": "annotate",
+            "title": "Scale CoreDNS replicas and enable NodeLocal DNSCache review",
+            "risk_level": "low",
+            "command_preview": "kubectl scale deploy/coredns -n kube-system --replicas=4",
+            "reason": "coredns error rate spiked first (03:01:00Z) before user-service & gateway.",
+        },
+        tags=["dns", "infra", "cascade"],
+    ),
+    "cache_stampede_redis": FaultScenario(
+        scenario_id="cache_stampede_redis",
+        title="Redis Hot-Key Eviction & Cache Stampede",
+        description="Redis eviction burst dropped cache hit rate, overloading catalog-service.",
+        alert_service="catalog-service",
+        alert_name="CatalogLatencyHigh",
+        severity="high",
+        alert_summary="catalog-service P99 latency jumped to 4100ms after cache miss storm",
+        expected_root_cause_service="redis-catalog",
+        expected_category="cache_failure",
+        topology_edges=[
+            ("api-gateway", "catalog-service"),
+            ("catalog-service", "redis-catalog"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:12:04Z",
+                "service": "redis-catalog",
+                "level": "ERROR",
+                "line": "redis.log:990",
+                "msg": "OOM command not allowed when used memory > 'maxmemory'; evicted_keys spike",
+            },
+            {
+                "ts": "2026-12-22T03:12:30Z",
+                "service": "catalog-service",
+                "level": "WARN",
+                "line": "catalog.log:611",
+                "msg": "Cache miss storm on hot key product:top100; falling back to primary DB",
+            },
+        ],
+        metrics=[
+            {
+                "service": "redis-catalog",
+                "metric": "evicted_keys_per_sec",
+                "baseline": 0.0,
+                "current": 1420.0,
+                "first_anomaly_ts": "2026-12-22T03:12:00Z",
+                "anomaly": True,
+            },
+            {
+                "service": "catalog-service",
+                "metric": "p99_latency_ms",
+                "baseline": 120.0,
+                "current": 4100.0,
+                "first_anomaly_ts": "2026-12-22T03:12:28Z",
+                "anomaly": True,
+            },
+        ],
+        traces=[
+            {
+                "trace_id": "tr-6006",
+                "service": "redis-catalog",
+                "span": "redis.SET",
+                "ts": "2026-12-22T03:12:04Z",
+                "status": "ERROR",
+                "duration_ms": 8.0,
+                "note": "maxmemory reached",
+            }
+        ],
+        git_diffs=[],
+        runbook_hint="Increase Redis maxmemory and add TTL jitter + singleflight locking.",
+        remediation={
+            "action_type": "adjust_config",
+            "title": "Enable TTL jitter and raise redis-catalog maxmemory limit",
+            "risk_level": "medium",
+            "command_preview": "redis-cli CONFIG SET maxmemory 4gb",
+            "reason": (
+                "redis-catalog OOM evictions began at 03:12:00Z prior to catalog-service spike."
+            ),
+        },
+        tags=["redis", "cache", "stampede"],
+    ),
+    "tls_cert_expiry": FaultScenario(
+        scenario_id="tls_cert_expiry",
+        title="Expired mTLS Certificate (With Decoy Docs Commit)",
+        description=(
+            "Expired certificate on payment-gateway broke calls despite an unrelated docs PR."
+        ),
+        alert_service="checkout-service",
+        alert_name="CheckoutTLSHandshakeFailed",
+        severity="critical",
+        alert_summary="checkout-service cannot establish mTLS session with payment-gateway",
+        expected_root_cause_service="payment-gateway",
+        expected_category="tls_error",
+        topology_edges=[
+            ("checkout-service", "payment-gateway"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:20:02Z",
+                "service": "payment-gateway",
+                "level": "ERROR",
+                "line": "pay-gw.log:84",
+                "msg": "x509: certificate has expired or is not yet valid (mTLS cert expired)",
+            },
+            {
+                "ts": "2026-12-22T03:20:20Z",
+                "service": "checkout-service",
+                "level": "ERROR",
+                "line": "checkout.log:771",
+                "msg": "TLS handshake failed calling payment-gateway:443",
+            },
+        ],
+        metrics=[
+            {
+                "service": "payment-gateway",
+                "metric": "tls_handshake_errors_per_sec",
+                "baseline": 0.0,
+                "current": 94.0,
+                "first_anomaly_ts": "2026-12-22T03:20:00Z",
+                "anomaly": True,
+            },
+            {
+                "service": "checkout-service",
+                "metric": "http_5xx_rate_pct",
+                "baseline": 0.1,
+                "current": 51.0,
+                "first_anomaly_ts": "2026-12-22T03:20:18Z",
+                "anomaly": True,
+            },
+        ],
+        traces=[
+            {
+                "trace_id": "tr-7007",
+                "service": "payment-gateway",
+                "span": "tls.accept",
+                "ts": "2026-12-22T03:20:02Z",
+                "status": "ERROR",
+                "duration_ms": 1.2,
+                "note": "x509 certificate expired",
+            }
+        ],
+        git_diffs=[
+            {
+                "sha": "d0c5f01",
+                "service": "checkout-service",
+                "ts": "2026-12-22T03:18:00Z",
+                "author": "docs-writer",
+                "title": "docs: fix typo in checkout README",
+                "diff": "- chekout flow\n+ checkout flow",
+            }
+        ],
+        runbook_hint="Rotate expired cert-manager secret; ignore unrelated README commits.",
+        remediation={
+            "action_type": "adjust_config",
+            "title": "Force cert-manager renewal on payment-gateway TLS secret",
+            "risk_level": "medium",
+            "command_preview": "cmctl renew payment-gateway-mtls -n prod",
+            "reason": "payment-gateway TLS cert expired at 03:20:00Z; docs commit is unrelated.",
+        },
+        tags=["tls", "decoy_commit", "security"],
+    ),
+    "memory_leak_oomkill": FaultScenario(
+        scenario_id="memory_leak_oomkill",
+        title="Worker Heap Leak & OOMKilled CrashLoop",
+        description="Unbounded cache list caused gradual RSS climb and OOMKill on worker-service.",
+        alert_service="worker-service",
+        alert_name="PodOOMKilledCrashLoop",
+        severity="high",
+        alert_summary="worker-service restarted 6 times in 15m with exit code 137 (OOMKilled)",
+        expected_root_cause_service="worker-service",
+        expected_category="resource_exhaustion",
+        topology_edges=[
+            ("api-gateway", "worker-service"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:30:10Z",
+                "service": "worker-service",
+                "level": "ERROR",
+                "line": "worker.log:1280",
+                "msg": "java.lang.OutOfMemoryError: heap pool exhausted (exit code 137 OOMKilled)",
+            }
+        ],
+        metrics=[
+            {
+                "service": "worker-service",
+                "metric": "memory_usage_pct",
+                "baseline": 48.0,
+                "current": 99.7,
+                "first_anomaly_ts": "2026-12-22T03:30:00Z",
+                "anomaly": True,
+            }
+        ],
+        traces=[
+            {
+                "trace_id": "tr-8008",
+                "service": "worker-service",
+                "span": "job.consume",
+                "ts": "2026-12-22T03:30:10Z",
+                "status": "ERROR",
+                "duration_ms": 0.0,
+                "note": "OOMKilled",
+            }
+        ],
+        git_diffs=[],
+        runbook_hint="Capture heap dump, bump limit temporarily, and bound in-memory buffer.",
+        remediation={
+            "action_type": "scale_pool",
+            "title": "Temporarily raise worker-service memory limit to stabilize queue",
+            "risk_level": "medium",
+            "command_preview": "kubectl set resources deploy/worker-service --limits=memory=4Gi",
+            "reason": "worker-service hit 99.7% memory usage and OOMKilled (exit 137).",
+        },
+        tags=["oom", "memory", "kubernetes"],
+    ),
+    "rate_limit_429_storm": FaultScenario(
+        scenario_id="rate_limit_429_storm",
+        title="External Search API 429 Quota Exhaustion",
+        description="External search-vendor began returning 429, backing up search-service.",
+        alert_service="search-service",
+        alert_name="SearchDegradedHighErrors",
+        severity="high",
+        alert_summary="search-service error rate climbed to 33% due to upstream quota limits",
+        expected_root_cause_service="search-vendor",
+        expected_category="rate_limited",
+        topology_edges=[
+            ("api-gateway", "search-service"),
+            ("search-service", "search-vendor"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:40:05Z",
+                "service": "search-vendor",
+                "level": "ERROR",
+                "line": "search-egress.log:219",
+                "msg": "HTTP 429 Too Many Requests: monthly quota exceeded (rate limit active)",
+            },
+            {
+                "ts": "2026-12-22T03:40:30Z",
+                "service": "search-service",
+                "level": "WARN",
+                "line": "search.log:440",
+                "msg": "Upstream search-vendor throttled requests; returning stale fallback",
+            },
+        ],
+        metrics=[
+            {
+                "service": "search-vendor",
+                "metric": "http_429_rate_pct",
+                "baseline": 0.0,
+                "current": 58.0,
+                "first_anomaly_ts": "2026-12-22T03:40:00Z",
+                "anomaly": True,
+            },
+            {
+                "service": "search-service",
+                "metric": "http_5xx_rate_pct",
+                "baseline": 0.2,
+                "current": 33.0,
+                "first_anomaly_ts": "2026-12-22T03:40:28Z",
+                "anomaly": True,
+            },
+        ],
+        traces=[
+            {
+                "trace_id": "tr-9009",
+                "service": "search-vendor",
+                "span": "vendor.query",
+                "ts": "2026-12-22T03:40:05Z",
+                "status": "ERROR",
+                "duration_ms": 42.0,
+                "note": "HTTP 429 quota exceeded",
+            }
+        ],
+        git_diffs=[],
+        runbook_hint="Enable response caching / fallback index and raise vendor rate limit tier.",
+        remediation={
+            "action_type": "adjust_config",
+            "title": "Switch search-service to fallback local index while quota resets",
+            "risk_level": "low",
+            "command_preview": "traceops config set search-service SEARCH_FALLBACK_LOCAL=true",
+            "reason": "search-vendor returned HTTP 429 starting at 03:40:00Z.",
+        },
+        tags=["rate_limit", "429", "vendor"],
+    ),
+    "decoy_commit_false_positive": FaultScenario(
+        scenario_id="decoy_commit_false_positive",
+        title="Kafka Disk Full (Trap: Unrelated CSS Commit)",
+        description="kafka-broker ran out of disk right after an unrelated frontend CSS commit.",
+        alert_service="event-consumer",
+        alert_name="ConsumerLagExploding",
+        severity="critical",
+        alert_summary="event-consumer lag exceeded 250k messages and producers stalled",
+        expected_root_cause_service="kafka-broker",
+        expected_category="disk_full",
+        topology_edges=[
+            ("event-consumer", "kafka-broker"),
+        ],
+        logs=[
+            {
+                "ts": "2026-12-22T03:50:08Z",
+                "service": "kafka-broker",
+                "level": "ERROR",
+                "line": "kafka.log:1502",
+                "msg": "java.io.IOException: No space left on device (disk full on /var/lib/kafka)",
+            },
+            {
+                "ts": "2026-12-22T03:50:40Z",
+                "service": "event-consumer",
+                "level": "ERROR",
+                "line": "consumer.log:812",
+                "msg": "Broker not available while fetching offsets from kafka-broker",
+            },
+        ],
+        metrics=[
+            {
+                "service": "kafka-broker",
+                "metric": "disk_usage_pct",
+                "baseline": 62.0,
+                "current": 100.0,
+                "first_anomaly_ts": "2026-12-22T03:50:00Z",
+                "anomaly": True,
+            },
+            {
+                "service": "event-consumer",
+                "metric": "consumer_lag",
+                "baseline": 120.0,
+                "current": 265000.0,
+                "first_anomaly_ts": "2026-12-22T03:50:35Z",
+                "anomaly": True,
+            },
+        ],
+        traces=[
+            {
+                "trace_id": "tr-1010",
+                "service": "kafka-broker",
+                "span": "log.append",
+                "ts": "2026-12-22T03:50:08Z",
+                "status": "ERROR",
+                "duration_ms": 0.0,
+                "note": "ENOSPC disk full",
+            }
+        ],
+        git_diffs=[
+            {
+                "sha": "c55f11a",
+                "service": "event-consumer",
+                "ts": "2026-12-22T03:48:00Z",
+                "author": "ui-dev",
+                "title": "style: adjust button padding in admin dashboard",
+                "diff": "- padding: 6px;\n+ padding: 8px;",
+            }
+        ],
+        runbook_hint=(
+            "Prune expired Kafka log segments or expand PVC; ignore unrelated CSS commits."
+        ),
+        remediation={
+            "action_type": "adjust_config",
+            "title": "Tighten retention.hours on kafka-broker and expand disk PVC",
+            "risk_level": "medium",
+            "command_preview": (
+                "kafka-configs --alter --entity-type topics --add-config retention.ms=86400000"
+            ),
+            "reason": "kafka-broker hit 100% disk (ENOSPC) at 03:50:00Z; CSS commit is unrelated.",
+        },
+        tags=["kafka", "disk_full", "decoy_commit"],
+    ),
 }
 
 

@@ -24,6 +24,7 @@ from ..models import (
     utc_now_iso,
 )
 from ..store.db import TraceOpsStore
+from ..store.runbook import RunbookStore
 from ..tools.budget import redact_secrets
 from ..tools.mcp_tools import ReadOnlyToolbox
 from .causality import verify_causal_chain
@@ -40,9 +41,25 @@ def _classify_category(
         if entry.get("service") == root_service
     )
     has_commit = any(g.get("service") == root_service for g in git_diffs)
+    if "no space left" in svc_logs or "disk full" in svc_logs or "enospc" in svc_logs:
+        return "disk_full"
+    if "x509" in svc_logs or "certificate" in svc_logs or "tls" in svc_logs:
+        return "tls_error"
+    if "429" in svc_logs or "rate limit" in svc_logs or "quota exceeded" in svc_logs:
+        return "rate_limited"
+    if "dns" in svc_logs or "eai_again" in svc_logs or "unknownhost" in svc_logs:
+        return "dns_failure"
+    if "evicted_keys" in svc_logs or ("maxmemory" in svc_logs and "redis" in root_service):
+        return "cache_failure"
     if "jwt" in svc_logs or "audience" in svc_logs or "config" in svc_logs:
         return "config_drift"
-    if "connection" in svc_logs or "hikari" in svc_logs or "pool" in svc_logs:
+    if (
+        "connection" in svc_logs
+        or "hikari" in svc_logs
+        or "pool" in svc_logs
+        or "oomkilled" in svc_logs
+        or "outofmemory" in svc_logs
+    ):
         return "resource_exhaustion"
     if "timeout" in svc_logs:
         return "dependency_timeout"
@@ -234,6 +251,7 @@ async def investigate_incident(
     incident: Incident,
     *,
     mode: RunMode = "auto",
+    runbooks: RunbookStore | None = None,
 ) -> Incident:
     """Run read-only multi-source investigation, PAVE causal verification, and queue HITL."""
     started = time.perf_counter()
@@ -267,6 +285,22 @@ async def investigate_incident(
         scenario.topology_edges,
     )
     category = _classify_category(root_service, logs_data, diffs_data)
+
+    # Recall similar historical incidents via Okapi BM25 from Runbook KB
+    if runbooks is not None:
+        query_text = f"{incident.title} {root_service} {category}"
+        for rb in runbooks.search_bm25(query_text, top_k=2):
+            evidence.append(
+                EvidenceRef(
+                    evidence_id=f"ev-rb-{rb['runbook_id']}",
+                    kind="runbook",
+                    service=str(rb["service"]),
+                    timestamp=str(rb["created_at"]),
+                    location=f"runbook:{rb['runbook_id']}",
+                    excerpt=f"Prior resolution (BM25={rb['score']}): {rb['resolution']}"[:220],
+                    signal_score=min(1.0, 0.75 + 0.05 * float(rb["score"])),
+                )
+            )
     causal_ok, causal_chain = verify_causal_chain(
         root_service=root_service,
         alert_service=incident.service,
@@ -384,6 +418,7 @@ def decide_approval(
     decision: str,
     actor: str = "oncall-engineer",
     comment: str = "",
+    runbooks: RunbookStore | None = None,
 ) -> Incident:
     """Apply a one-time HITL decision (approved/rejected) to an incident ticket."""
     if decision not in {"approved", "rejected"}:
@@ -405,6 +440,15 @@ def decide_approval(
     incident.status = "resolved" if decision == "approved" else "rejected"
     incident.updated_at = utc_now_iso()
     store.save_incident(incident)
+    if decision == "approved" and runbooks is not None:
+        rb = runbooks.record_from_incident(incident)
+        if rb is not None:
+            store.record_audit(
+                incident_id,
+                "runbook_recorded",
+                "traceops",
+                f"Saved reusable runbook {rb['runbook_id']} for {rb['service']} ({rb['category']})",
+            )
     store.record_audit(
         incident_id,
         f"approval_{decision}",

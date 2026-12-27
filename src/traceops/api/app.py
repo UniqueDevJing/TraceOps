@@ -9,11 +9,14 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from ..adapters.log_sampler import cluster_logs
+from ..adapters.metrics_analyzer import detect_anomalies
 from ..agent.engine import decide_approval, investigate_incident
 from ..arena.scenarios import get_scenario, list_scenarios
 from ..ingest.correlator import ingest_alert, normalize_alertmanager_payload
 from ..models import AuditEntry, Incident, RunMode
 from ..store.db import TraceOpsStore
+from ..store.runbook import RunbookStore
 from ..tools.mcp_tools import ReadOnlyToolbox
 
 app = FastAPI(
@@ -26,6 +29,7 @@ app = FastAPI(
 )
 
 _STORE: TraceOpsStore | None = None
+_RUNBOOKS: RunbookStore | None = None
 _STATIC_INDEX = Path(__file__).resolve().parent.parent / "static" / "index.html"
 
 
@@ -36,11 +40,21 @@ def get_store() -> TraceOpsStore:
     return _STORE
 
 
+def get_runbooks() -> RunbookStore:
+    global _RUNBOOKS
+    if _RUNBOOKS is None:
+        _RUNBOOKS = RunbookStore()
+    return _RUNBOOKS
+
+
 def reset_store(db_path: str | Path | None = None) -> TraceOpsStore:
-    global _STORE
+    global _STORE, _RUNBOOKS
     if _STORE is not None:
         _STORE.close()
+    if _RUNBOOKS is not None:
+        _RUNBOOKS.close()
     _STORE = TraceOpsStore(db_path)
+    _RUNBOOKS = RunbookStore(db_path)
     return _STORE
 
 
@@ -52,6 +66,23 @@ class DecideRequest(BaseModel):
     decision: Literal["approved", "rejected"]
     actor: str = "oncall-engineer"
     comment: str = ""
+
+
+class LogAnalyzeRequest(BaseModel):
+    lines: list[str]
+    top_n: int = 5
+
+
+class MetricAnalyzeRequest(BaseModel):
+    points: list[tuple[str, float]]
+    baseline_window: int = 5
+    z_threshold: float = 3.0
+    ratio_threshold: float = 2.0
+
+
+class RunbookSearchRequest(BaseModel):
+    query: str
+    top_k: int = 3
 
 
 @app.get("/", include_in_schema=False)
@@ -99,7 +130,7 @@ async def inject_scenario(scenario_id: str, req: InjectRequest | None = None) ->
     store = get_store()
     incident, _dedup = ingest_alert(store, scenario.to_alert())
     try:
-        return await investigate_incident(store, incident, mode=mode)
+        return await investigate_incident(store, incident, mode=mode, runbooks=get_runbooks())
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -157,11 +188,37 @@ async def decide_ticket(incident_id: str, ticket_id: str, req: DecideRequest) ->
             decision=req.decision,
             actor=req.actor,
             comment=req.comment,
+            runbooks=get_runbooks(),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/runbooks")
+async def list_runbooks(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, str]]:
+    return get_runbooks().list_entries(limit=limit)
+
+
+@app.post("/runbooks/search")
+async def search_runbooks(req: RunbookSearchRequest) -> list[dict[str, Any]]:
+    return get_runbooks().search_bm25(req.query, top_k=req.top_k)
+
+
+@app.post("/analyze/logs")
+async def analyze_logs(req: LogAnalyzeRequest) -> dict[str, Any]:
+    return cluster_logs(req.lines, top_n=req.top_n)
+
+
+@app.post("/analyze/metrics")
+async def analyze_metrics(req: MetricAnalyzeRequest) -> dict[str, Any]:
+    return detect_anomalies(
+        req.points,
+        baseline_window=req.baseline_window,
+        z_threshold=req.z_threshold,
+        ratio_threshold=req.ratio_threshold,
+    )
 
 
 @app.get("/eval/arena")
