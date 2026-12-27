@@ -1,0 +1,21 @@
+# Example external read-only MCP server registry for TraceOps.
+# Copy to config/mcp_servers.yaml and adjust endpoints/tokens as needed.
+# ReadOnlyPolicy automatically blocks mutating tools (delete/patch/apply/exec/restart).
+
+servers:
+  - name: grafana-prometheus
+    transport: sse
+    url: http://127.0.0.1:8000/sse
+    enabled: false
+    read_only_only: true
+    timeout_seconds: 15.0
+    max_output_chars: 2400
+
+  - name: github-readonly
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    enabled: false
+    read_only_only: true
+    timeout_seconds: 15.0
+    max_output_chars: 2400

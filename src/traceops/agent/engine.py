@@ -37,6 +37,7 @@ from .causality import (
     verify_causal_chain,
 )
 from .events import InvestigationEventBus
+from .hypothesis import gather_evidence_parallel, plan_initial_hypotheses
 
 _EVIDENCE_REF_RE = re.compile(r"\bev-[a-zA-Z0-9_-]+\b")
 _DEFAULT_SKEW_TOLERANCE_SECONDS = 5.0
@@ -354,18 +355,30 @@ async def investigate_incident(
 
     try:
         toolbox = ReadOnlyToolbox(active_provider)
-        steps: list[ToolStep] = []
-        metrics_data, metrics_txt, s1 = toolbox.call_tool(1, "query_metrics")
-        _emit("tool_step", s1.model_dump())
-        logs_data, logs_txt, s2 = toolbox.call_tool(2, "search_logs")
-        _emit("tool_step", s2.model_dump())
-        _, _, s3 = toolbox.call_tool(3, "get_service_topology")
-        _emit("tool_step", s3.model_dump())
-        _, _, s4 = toolbox.call_tool(4, "get_traces")
-        _emit("tool_step", s4.model_dump())
-        diffs_data, diffs_txt, s5 = toolbox.call_tool(5, "get_git_diffs")
-        _emit("tool_step", s5.model_dump())
-        steps.extend([s1, s2, s3, s4, s5])
+        initial_plans = plan_initial_hypotheses(incident)
+        _emit("hypothesis_planned", {"count": len(initial_plans), "plans": initial_plans})
+
+        tool_names = [
+            "query_metrics",
+            "search_logs",
+            "get_service_topology",
+            "get_traces",
+            "get_git_diffs",
+        ]
+        gathered = await gather_evidence_parallel(toolbox, tool_names)
+        metrics_data, metrics_txt, s1 = gathered["query_metrics"]
+        logs_data, logs_txt, s2 = gathered["search_logs"]
+        _, _, s3 = gathered["get_service_topology"]
+        _, _, s4 = gathered["get_traces"]
+        diffs_data, diffs_txt, s5 = gathered["get_git_diffs"]
+        steps: list[ToolStep] = [s1, s2, s3, s4, s5]
+        for step in steps:
+            _emit("tool_step", step.model_dump())
+            if step.health_status in {"error", "schema_invalid"}:
+                _emit(
+                    "tool_health_warning",
+                    {"tool_name": step.tool_name, "health_status": step.health_status},
+                )
 
         topology_edges = active_provider.get_service_topology()
         evidence = _build_evidence(metrics_data, logs_data, diffs_data)
