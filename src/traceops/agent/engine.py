@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from typing import Any
@@ -23,11 +24,23 @@ from ..models import (
     ToolStep,
     utc_now_iso,
 )
+from ..providers.base import ArenaTelemetryProvider, TelemetryProvider
+from ..providers.live import LiveTelemetryProvider
 from ..store.db import TraceOpsStore
 from ..store.runbook import RunbookStore
 from ..tools.budget import redact_secrets
 from ..tools.mcp_tools import ReadOnlyToolbox
-from .causality import verify_causal_chain
+from .causality import (
+    compute_dependency_depths,
+    extract_first_seen,
+    parse_iso_ts,
+    verify_causal_chain,
+)
+from .events import InvestigationEventBus
+
+_EVIDENCE_REF_RE = re.compile(r"\bev-[a-zA-Z0-9_-]+\b")
+_DEFAULT_SKEW_TOLERANCE_SECONDS = 5.0
+_DEFAULT_LOOKBACK_SECONDS = 1800.0
 
 
 def _classify_category(
@@ -73,24 +86,22 @@ def _pick_root_cause_service(
     metrics: list[dict[str, Any]],
     logs: list[dict[str, Any]],
     topology_edges: list[tuple[str, str]],
-) -> tuple[str, list[Hypothesis]]:
-    """Rank services by earliest anomaly timestamp and dependency depth to avoid victim blame."""
-    first_seen: dict[str, str] = {}
-    for m in metrics:
-        ts = str(m.get("first_anomaly_ts") or "")
-        if m.get("anomaly") and ts:
-            svc = str(m["service"])
-            if svc not in first_seen or ts < first_seen[svc]:
-                first_seen[svc] = ts
-    for log in logs:
-        if log.get("level") == "ERROR":
-            svc = str(log.get("service"))
-            ts = str(log.get("ts") or "")
-            if ts and (svc not in first_seen or ts < first_seen[svc]):
-                first_seen[svc] = ts
+    *,
+    reference_ts: str | None = None,
+    skew_tolerance_seconds: float = _DEFAULT_SKEW_TOLERANCE_SECONDS,
+    max_lookback_seconds: float | None = _DEFAULT_LOOKBACK_SECONDS,
+) -> tuple[str, list[str], list[Hypothesis]]:
+    """Rank services by earliest anomaly timestamp, breaking NTP-skew ties by callee depth."""
+    first_seen = extract_first_seen(
+        metrics=metrics,
+        logs=logs,
+        levels=frozenset({"ERROR"}),
+        reference_ts=reference_ts,
+        max_lookback_seconds=max_lookback_seconds,
+    )
 
     if not first_seen:
-        return alert_service, [
+        return alert_service, [alert_service], [
             Hypothesis(
                 id="hyp-1",
                 title=f"No anomalous telemetry found; keeping alerting service {alert_service}",
@@ -102,33 +113,85 @@ def _pick_root_cause_service(
             )
         ]
 
-    ordered = sorted(first_seen.items(), key=lambda pair: pair[1])
-    root_service = ordered[0][0]
+    depths = compute_dependency_depths(topology_edges)
+    ordered_by_ts = sorted(
+        first_seen.items(),
+        key=lambda pair: (parse_iso_ts(pair[1]) or pair[1]),
+    )
+    earliest_dt = parse_iso_ts(ordered_by_ts[0][1])
+
+    # Cluster candidates whose first_seen falls within the NTP clock-skew tolerance window.
+    skew_cluster: list[tuple[str, str]] = []
+    for svc, ts in ordered_by_ts:
+        dt = parse_iso_ts(ts)
+        if earliest_dt is not None and dt is not None:
+            if (dt - earliest_dt).total_seconds() <= skew_tolerance_seconds:
+                skew_cluster.append((svc, ts))
+        elif ts == ordered_by_ts[0][1]:
+            skew_cluster.append((svc, ts))
+
+    # Prefer the deepest downstream callee in the tie window; then earliest timestamp.
+    skew_cluster.sort(
+        key=lambda pair: (-depths.get(pair[0], 0), parse_iso_ts(pair[1]) or pair[1])
+    )
+    root_service = skew_cluster[0][0]
+    suspected_roots = [svc for svc, _ in skew_cluster]
     callees = {dst for _, dst in topology_edges}
+
+    ordered = skew_cluster + [item for item in ordered_by_ts if item not in skew_cluster]
     hypotheses: list[Hypothesis] = []
     for idx, (svc, ts) in enumerate(ordered, start=1):
         is_root = svc == root_service
         is_dep = svc in callees
+        in_tie = svc in suspected_roots and not is_root
         hypotheses.append(
             Hypothesis(
                 id=f"hyp-{idx}",
                 title=(
                     f"{svc} initiated fault cascade at {ts}"
                     if is_root
-                    else f"{svc} exhibited downstream symptom at {ts}"
+                    else (
+                        f"{svc} co-occurred within skew window at {ts}"
+                        if in_tie
+                        else f"{svc} exhibited downstream symptom at {ts}"
+                    )
                 ),
                 suspect_service=svc,
-                category="upstream_root" if is_root else "downstream_victim",
-                status="confirmed" if is_root else "eliminated",
-                confidence=0.92 if (is_root and is_dep) else (0.85 if is_root else 0.18),
-                rationale=(
-                    "Earliest anomaly timestamp and upstream dependency position."
+                category=(
+                    "upstream_root"
                     if is_root
-                    else f"Failed after {root_service} ({ordered[0][1]}); treated as victim."
+                    else ("concurrent_suspect" if in_tie else "downstream_victim")
+                ),
+                status="confirmed" if is_root else ("inconclusive" if in_tie else "eliminated"),
+                confidence=(
+                    0.92
+                    if (is_root and is_dep)
+                    else (0.85 if is_root else (0.45 if in_tie else 0.18))
+                ),
+                rationale=(
+                    "Earliest anomaly within clock-skew window and deepest dependency position."
+                    if is_root
+                    else (
+                        "Occurred within clock-skew tolerance; retained as secondary suspect."
+                        if in_tie
+                        else (
+                            f"Failed after {root_service} ({first_seen[root_service]}); "
+                            "treated as victim."
+                        )
+                    )
                 ),
             )
         )
-    return root_service, hypotheses
+    return root_service, suspected_roots, hypotheses
+
+
+def verify_evidence_citations(summary: str, evidence: list[EvidenceRef]) -> bool:
+    """Return True if every ``ev-*`` identifier cited in summary exists in collected evidence."""
+    cited = set(_EVIDENCE_REF_RE.findall(summary))
+    if not cited:
+        return True
+    known = {e.evidence_id for e in evidence}
+    return cited.issubset(known)
 
 
 async def _call_openai_summary(
@@ -161,7 +224,8 @@ async def _call_openai_summary(
                 "role": "system",
                 "content": (
                     "You are a concise SRE RCA analyst. Summarize the root cause in 2 sentences "
-                    "using ONLY the provided redacted evidence. Never invent causes."
+                    "using ONLY the provided redacted evidence. Cite evidence IDs (ev-*) verbatim "
+                    "and never invent causes or IDs."
                 ),
             },
             {
@@ -231,6 +295,8 @@ def _build_evidence(
         )
         idx += 1
     for diff in git_diffs:
+        diff_lines = str(diff.get("diff") or "").splitlines()
+        first_line = diff_lines[0][:120] if diff_lines else ""
         refs.append(
             EvidenceRef(
                 evidence_id=f"ev-{idx}",
@@ -238,12 +304,26 @@ def _build_evidence(
                 service=str(diff["service"]),
                 timestamp=str(diff.get("ts") or ""),
                 location=f"commit:{diff['sha']}",
-                excerpt=f"{diff['title']} | {diff['diff'].splitlines()[0][:120]}",
+                excerpt=f"{diff['title']} | {first_line}",
                 signal_score=0.98,
             )
         )
         idx += 1
     return refs
+
+
+def _resolve_provider(
+    incident: Incident,
+    provider: TelemetryProvider | None,
+) -> TelemetryProvider:
+    if provider is not None:
+        return provider
+    scenario: FaultScenario | None = (
+        get_scenario(incident.scenario_id) if incident.scenario_id else None
+    )
+    if scenario is not None:
+        return ArenaTelemetryProvider(scenario)
+    return LiveTelemetryProvider(incident)
 
 
 async def investigate_incident(
@@ -252,162 +332,221 @@ async def investigate_incident(
     *,
     mode: RunMode = "auto",
     runbooks: RunbookStore | None = None,
+    provider: TelemetryProvider | None = None,
+    event_bus: InvestigationEventBus | None = None,
+    skew_tolerance_seconds: float = _DEFAULT_SKEW_TOLERANCE_SECONDS,
+    max_lookback_seconds: float | None = _DEFAULT_LOOKBACK_SECONDS,
 ) -> Incident:
     """Run read-only multi-source investigation, PAVE causal verification, and queue HITL."""
     started = time.perf_counter()
-    scenario: FaultScenario | None = (
-        get_scenario(incident.scenario_id) if incident.scenario_id else None
-    )
-    if scenario is None:
-        raise ValueError(
-            f"Incident {incident.incident_id} has no bound Fault Arena scenario_id."
-        )
+    active_provider = _resolve_provider(incident, provider)
+    reference_ts = incident.alerts[0].timestamp if incident.alerts else incident.created_at
+
+    def _emit(event_type: str, data: dict[str, Any]) -> None:
+        if event_bus is not None:
+            event_bus.publish(incident.incident_id, event_type, data)
 
     incident.status = "investigating"
     incident.updated_at = utc_now_iso()
     store.save_incident(incident)
     store.record_audit(incident.incident_id, "investigation_started", "traceops", f"mode={mode}")
+    _emit("investigation_started", {"mode": mode, "service": incident.service})
 
-    toolbox = ReadOnlyToolbox(scenario)
-    steps: list[ToolStep] = []
-    metrics_data, metrics_txt, s1 = toolbox.call_tool(1, "query_metrics")
-    logs_data, logs_txt, s2 = toolbox.call_tool(2, "search_logs")
-    _, _, s3 = toolbox.call_tool(3, "get_service_topology")
-    _, _, s4 = toolbox.call_tool(4, "get_traces")
-    diffs_data, diffs_txt, s5 = toolbox.call_tool(5, "get_git_diffs")
-    steps.extend([s1, s2, s3, s4, s5])
+    try:
+        toolbox = ReadOnlyToolbox(active_provider)
+        steps: list[ToolStep] = []
+        metrics_data, metrics_txt, s1 = toolbox.call_tool(1, "query_metrics")
+        _emit("tool_step", s1.model_dump())
+        logs_data, logs_txt, s2 = toolbox.call_tool(2, "search_logs")
+        _emit("tool_step", s2.model_dump())
+        _, _, s3 = toolbox.call_tool(3, "get_service_topology")
+        _emit("tool_step", s3.model_dump())
+        _, _, s4 = toolbox.call_tool(4, "get_traces")
+        _emit("tool_step", s4.model_dump())
+        diffs_data, diffs_txt, s5 = toolbox.call_tool(5, "get_git_diffs")
+        _emit("tool_step", s5.model_dump())
+        steps.extend([s1, s2, s3, s4, s5])
 
-    evidence = _build_evidence(metrics_data, logs_data, diffs_data)
-    root_service, hypotheses = _pick_root_cause_service(
-        incident.service,
-        metrics_data,
-        logs_data,
-        scenario.topology_edges,
-    )
-    category = _classify_category(root_service, logs_data, diffs_data)
-
-    # Recall similar historical incidents via Okapi BM25 from Runbook KB
-    if runbooks is not None:
-        query_text = f"{incident.title} {root_service} {category}"
-        for rb in runbooks.search_bm25(query_text, top_k=2):
-            evidence.append(
-                EvidenceRef(
-                    evidence_id=f"ev-rb-{rb['runbook_id']}",
-                    kind="runbook",
-                    service=str(rb["service"]),
-                    timestamp=str(rb["created_at"]),
-                    location=f"runbook:{rb['runbook_id']}",
-                    excerpt=f"Prior resolution (BM25={rb['score']}): {rb['resolution']}"[:220],
-                    signal_score=min(1.0, 0.75 + 0.05 * float(rb["score"])),
-                )
-            )
-    causal_ok, causal_chain = verify_causal_chain(
-        root_service=root_service,
-        alert_service=incident.service,
-        metrics=metrics_data,
-        logs=logs_data,
-        topology_edges=scenario.topology_edges,
-        evidence=evidence,
-    )
-
-    for hyp in hypotheses:
-        hyp.supporting_evidence_ids = [
-            e.evidence_id for e in evidence if e.service == hyp.suspect_service
-        ]
-
-    det_summary = (
-        f"Root cause isolated to `{root_service}` ({category}). "
-        f"Verified causal propagation={'YES' if causal_ok else 'NO'} "
-        f"across {len(causal_chain)} hop(s) to alerting service `{incident.service}`. "
-        f"Runbook: {scenario.runbook_hint}"
-    )
-
-    execution_mode: ExecutionMode = "deterministic"
-    fallback_reason: str | None = None
-    summary = det_summary
-    prompt_tokens = 0
-    completion_tokens = 0
-    cost_usd = 0.0
-
-    if mode in ("auto", "llm"):
-        ev_bundle = json.dumps(
-            {
-                "metrics": metrics_txt[:600],
-                "logs": logs_txt[:800],
-                "git_diffs": diffs_txt[:500],
-            },
-            ensure_ascii=False,
+        topology_edges = active_provider.get_service_topology()
+        evidence = _build_evidence(metrics_data, logs_data, diffs_data)
+        root_service, suspected_roots, hypotheses = _pick_root_cause_service(
+            incident.service,
+            metrics_data,
+            logs_data,
+            topology_edges,
+            reference_ts=reference_ts,
+            skew_tolerance_seconds=skew_tolerance_seconds,
+            max_lookback_seconds=max_lookback_seconds,
         )
-        try:
-            llm_summary, prompt_tokens, completion_tokens, cost_usd = await _call_openai_summary(
-                incident=incident,
-                root_service=root_service,
-                category=category,
-                evidence_text=ev_bundle,
+        category = _classify_category(root_service, logs_data, diffs_data)
+        _emit(
+            "hypothesis_updated",
+            {
+                "root_cause_service": root_service,
+                "suspected_roots": suspected_roots,
+                "hypotheses": len(hypotheses),
+            },
+        )
+
+        # Recall similar historical incidents via Okapi BM25 from Runbook KB
+        if runbooks is not None:
+            query_text = f"{incident.title} {root_service} {category}"
+            for rb in runbooks.search_bm25(query_text, top_k=2):
+                evidence.append(
+                    EvidenceRef(
+                        evidence_id=f"ev-rb-{rb['runbook_id']}",
+                        kind="runbook",
+                        service=str(rb["service"]),
+                        timestamp=str(rb["created_at"]),
+                        location=f"runbook:{rb['runbook_id']}",
+                        excerpt=f"Prior resolution (BM25={rb['score']}): {rb['resolution']}"[:220],
+                        signal_score=min(1.0, 0.75 + 0.05 * float(rb["score"])),
+                    )
+                )
+
+        causal_ok, causal_chain = verify_causal_chain(
+            root_service=root_service,
+            alert_service=incident.service,
+            metrics=metrics_data,
+            logs=logs_data,
+            topology_edges=topology_edges,
+            evidence=evidence,
+            levels=frozenset({"ERROR"}),
+            reference_ts=reference_ts,
+            max_lookback_seconds=max_lookback_seconds,
+            skew_tolerance_seconds=skew_tolerance_seconds,
+        )
+        _emit(
+            "causality_verified",
+            {"verified": causal_ok, "hops": len(causal_chain)},
+        )
+
+        for hyp in hypotheses:
+            hyp.supporting_evidence_ids = [
+                e.evidence_id for e in evidence if e.service == hyp.suspect_service
+            ]
+
+        det_summary = (
+            f"Root cause isolated to `{root_service}` ({category}). "
+            f"Verified causal propagation={'YES' if causal_ok else 'NO'} "
+            f"across {len(causal_chain)} hop(s) to alerting service `{incident.service}`. "
+            f"Runbook: {active_provider.runbook_hint}"
+        )
+
+        execution_mode: ExecutionMode = "deterministic"
+        fallback_reason: str | None = None
+        summary = det_summary
+        prompt_tokens = 0
+        completion_tokens = 0
+        cost_usd = 0.0
+
+        if mode in ("auto", "llm"):
+            ev_bundle = json.dumps(
+                {
+                    "metrics": metrics_txt[:600],
+                    "logs": logs_txt[:800],
+                    "git_diffs": diffs_txt[:500],
+                },
+                ensure_ascii=False,
             )
-            if llm_summary:
-                summary = llm_summary
-                execution_mode = "llm"
-            else:
-                raise RuntimeError("LLM returned empty summary")
-        except Exception as exc:
-            if mode == "llm":
-                raise
+            try:
+                (
+                    llm_summary,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                ) = await _call_openai_summary(
+                    incident=incident,
+                    root_service=root_service,
+                    category=category,
+                    evidence_text=ev_bundle,
+                )
+                if llm_summary:
+                    summary = llm_summary
+                    execution_mode = "llm"
+                else:
+                    raise RuntimeError("LLM returned empty summary")
+            except Exception as exc:
+                if mode == "llm":
+                    raise
+                execution_mode = "deterministic_fallback"
+                fallback_reason = str(exc)
+
+        citations_ok = verify_evidence_citations(summary, evidence)
+        if not citations_ok and execution_mode == "llm":
+            # Prevent hallucinated evidence IDs from reaching operators.
+            summary = det_summary
             execution_mode = "deterministic_fallback"
-            fallback_reason = str(exc)
+            fallback_reason = "LLM summary cited unknown evidence ID(s)"
+            citations_ok = True
 
-    confidence = 0.91 if (causal_ok and evidence) else (0.68 if evidence else 0.35)
-    action = RecommendedAction(
-        action_id=f"act-{uuid.uuid4().hex[:8]}",
-        action_type=scenario.remediation["action_type"],  # type: ignore[arg-type]
-        title=scenario.remediation["title"],
-        risk_level=scenario.remediation["risk_level"],  # type: ignore[arg-type]
-        command_preview=scenario.remediation["command_preview"],
-        reason=scenario.remediation["reason"],
-    )
-    ticket = ApprovalTicket(
-        ticket_id=f"hitl-{uuid.uuid4().hex[:8]}",
-        incident_id=incident.incident_id,
-        action=action,
-        status="pending",
-    )
-    duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        confidence = 0.91 if (causal_ok and evidence) else (0.68 if evidence else 0.35)
+        remediation = active_provider.remediation_proposal
+        action = RecommendedAction(
+            action_id=f"act-{uuid.uuid4().hex[:8]}",
+            action_type=remediation["action_type"],  # type: ignore[arg-type]
+            title=remediation["title"],
+            risk_level=remediation["risk_level"],  # type: ignore[arg-type]
+            command_preview=remediation["command_preview"],
+            reason=remediation["reason"],
+        )
+        ticket = ApprovalTicket(
+            ticket_id=f"hitl-{uuid.uuid4().hex[:8]}",
+            incident_id=incident.incident_id,
+            action=action,
+            status="pending",
+        )
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
-    report = RCAReport(
-        incident_id=incident.incident_id,
-        execution_mode=execution_mode,
-        fallback_reason=fallback_reason,
-        root_cause_service=root_service,
-        root_cause_category=category,
-        summary=summary,
-        confidence=confidence,
-        causality_verified=causal_ok,
-        causal_chain=causal_chain,
-        hypotheses=hypotheses,
-        evidence=evidence,
-        steps=steps,
-        recommended_actions=[action],
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        estimated_cost_usd=cost_usd,
-        duration_ms=duration_ms,
-    )
+        report = RCAReport(
+            incident_id=incident.incident_id,
+            execution_mode=execution_mode,
+            fallback_reason=fallback_reason,
+            root_cause_service=root_service,
+            root_cause_category=category,
+            suspected_roots=suspected_roots,
+            summary=summary,
+            confidence=confidence,
+            causality_verified=causal_ok,
+            citations_grounded=citations_ok,
+            causal_chain=causal_chain,
+            hypotheses=hypotheses,
+            evidence=evidence,
+            steps=steps,
+            recommended_actions=[action],
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            estimated_cost_usd=cost_usd,
+            duration_ms=duration_ms,
+        )
 
-    incident.report = report
-    incident.approval_tickets = [ticket]
-    incident.status = "pending_approval"
-    incident.updated_at = utc_now_iso()
-    store.save_incident(incident)
-    store.record_audit(
-        incident.incident_id,
-        "rca_completed",
-        "traceops",
-        (
-            f"mode={execution_mode} root={root_service} category={category} "
-            f"causal_verified={causal_ok} ticket={ticket.ticket_id}"
-        ),
-    )
-    return incident
+        incident.report = report
+        incident.approval_tickets = [ticket]
+        incident.status = "pending_approval"
+        incident.updated_at = utc_now_iso()
+        store.save_incident(incident)
+        store.record_audit(
+            incident.incident_id,
+            "rca_completed",
+            "traceops",
+            (
+                f"mode={execution_mode} root={root_service} category={category} "
+                f"causal_verified={causal_ok} ticket={ticket.ticket_id}"
+            ),
+        )
+        _emit(
+            "rca_completed",
+            {
+                "root_cause_service": root_service,
+                "causality_verified": causal_ok,
+                "execution_mode": execution_mode,
+                "ticket_id": ticket.ticket_id,
+            },
+        )
+        return incident
+    except Exception as exc:
+        _emit("investigation_failed", {"error": str(exc)})
+        raise
 
 
 def decide_approval(
