@@ -1,0 +1,21 @@
+services:
+  traceops:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      TRACEOPS_DB_PATH: /data/traceops.db
+      # Optional LLM & Auth settings:
+      # TRACEOPS_LLM_API_KEY: ""
+      # TRACEOPS_LLM_BASE_URL: "https://api.openai.com/v1"
+      # TRACEOPS_LLM_MODEL: "gpt-4o-mini"
+      # TRACEOPS_WEBHOOK_SECRET: ""
+      # TRACEOPS_ADMIN_TOKEN: ""
+    volumes:
+      - traceops_data:/data
+    restart: unless-stopped
+
+volumes:
+  traceops_data:

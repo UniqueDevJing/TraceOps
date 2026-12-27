@@ -24,4 +24,4 @@ jobs:
       - name: Test
         run: pytest -v
       - name: Fault Arena benchmark gate
-        run: traceops bench --mode deterministic
+        run: traceops bench --mode deterministic --min-accuracy 1.0 --min-causal-rate 1.0 --min-grounding-rate 1.0
