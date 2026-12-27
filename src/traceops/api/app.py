@@ -5,13 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..adapters.log_sampler import cluster_logs
 from ..adapters.metrics_analyzer import detect_anomalies
 from ..agent.engine import decide_approval, investigate_incident
+from ..agent.events import InvestigationEventBus
 from ..arena.scenarios import get_scenario, list_scenarios
 from ..ingest.correlator import ingest_alert, normalize_alertmanager_payload
 from ..models import AuditEntry, Incident, RunMode
@@ -21,15 +22,17 @@ from ..tools.mcp_tools import ReadOnlyToolbox
 
 app = FastAPI(
     title="TraceOps",
-    version="0.1.0",
+    version="0.2.5",
     description=(
         "Event-driven AI SRE incident investigation agent with alert correlation, "
-        "budgeted read-only MCP tools, PAVE causal verification, and HITL approvals."
+        "TelemetryProvider abstraction, async SSE streaming, budgeted read-only MCP tools, "
+        "PAVE causal verification, and HITL approvals."
     ),
 )
 
 _STORE: TraceOpsStore | None = None
 _RUNBOOKS: RunbookStore | None = None
+_EVENT_BUS: InvestigationEventBus = InvestigationEventBus()
 _STATIC_INDEX = Path(__file__).resolve().parent.parent / "static" / "index.html"
 
 
@@ -47,6 +50,10 @@ def get_runbooks() -> RunbookStore:
     return _RUNBOOKS
 
 
+def get_event_bus() -> InvestigationEventBus:
+    return _EVENT_BUS
+
+
 def reset_store(db_path: str | Path | None = None) -> TraceOpsStore:
     global _STORE, _RUNBOOKS
     if _STORE is not None:
@@ -55,7 +62,28 @@ def reset_store(db_path: str | Path | None = None) -> TraceOpsStore:
         _RUNBOOKS.close()
     _STORE = TraceOpsStore(db_path)
     _RUNBOOKS = RunbookStore(db_path)
+    _EVENT_BUS.clear()
     return _STORE
+
+
+async def _run_background_investigation(
+    incident_id: str,
+    mode: RunMode,
+) -> None:
+    store = get_store()
+    inc = store.get_incident(incident_id)
+    if inc is None:
+        return
+    try:
+        await investigate_incident(
+            store,
+            inc,
+            mode=mode,
+            runbooks=get_runbooks(),
+            event_bus=get_event_bus(),
+        )
+    except Exception as exc:  # pragma: no cover - surfaced via audit & event bus
+        store.record_audit(incident_id, "investigation_failed", "traceops", str(exc))
 
 
 class InjectRequest(BaseModel):
@@ -95,7 +123,7 @@ async def health() -> dict[str, str | int]:
     return {
         "status": "ok",
         "service": "traceops",
-        "version": "0.1.0",
+        "version": "0.2.5",
         "incidents": get_store().count_incidents(),
     }
 
@@ -130,29 +158,63 @@ async def inject_scenario(scenario_id: str, req: InjectRequest | None = None) ->
     store = get_store()
     incident, _dedup = ingest_alert(store, scenario.to_alert())
     try:
-        return await investigate_incident(store, incident, mode=mode, runbooks=get_runbooks())
+        return await investigate_incident(
+            store,
+            incident,
+            mode=mode,
+            runbooks=get_runbooks(),
+            event_bus=get_event_bus(),
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/webhooks/alertmanager")
-async def alertmanager_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+async def alertmanager_webhook(
+    payload: dict[str, Any],
+    response: Response,
+    background_tasks: BackgroundTasks,
+    investigate: bool = True,
+    sync: bool = False,
+    mode: RunMode = "auto",
+) -> dict[str, Any]:
     try:
         events = normalize_alertmanager_payload(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     store = get_store()
+    bus = get_event_bus()
     results = []
+    any_queued = False
     for alert in events:
         inc, deduplicated = ingest_alert(store, alert)
+        queued = False
+        if investigate and not deduplicated:
+            if sync:
+                inc = await investigate_incident(
+                    store,
+                    inc,
+                    mode=mode,
+                    runbooks=get_runbooks(),
+                    event_bus=bus,
+                )
+            else:
+                bus.publish(inc.incident_id, "queued", {"mode": mode, "service": inc.service})
+                background_tasks.add_task(_run_background_investigation, inc.incident_id, mode)
+                queued = True
+                any_queued = True
         results.append(
             {
                 "incident_id": inc.incident_id,
                 "service": inc.service,
+                "status": inc.status,
                 "alert_count": inc.alert_count,
                 "deduplicated": deduplicated,
+                "queued": queued,
             }
         )
+    if any_queued:
+        response.status_code = 202
     return {"received": len(events), "incidents": results}
 
 
@@ -171,6 +233,18 @@ async def get_incident(incident_id: str) -> Incident:
     if inc is None:
         raise HTTPException(status_code=404, detail=f"Incident not found: {incident_id}")
     return inc
+
+
+@app.get("/incidents/{incident_id}/stream")
+async def stream_incident(incident_id: str) -> StreamingResponse:
+    inc = get_store().get_incident(incident_id)
+    if inc is None:
+        raise HTTPException(status_code=404, detail=f"Incident not found: {incident_id}")
+    return StreamingResponse(
+        get_event_bus().subscribe(incident_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/incidents/{incident_id}/audit", response_model=list[AuditEntry])

@@ -118,9 +118,11 @@ class RCAReport(BaseModel):
     fallback_reason: str | None = None
     root_cause_service: str
     root_cause_category: str
+    suspected_roots: list[str] = Field(default_factory=list)
     summary: str
     confidence: float = Field(ge=0.0, le=1.0)
     causality_verified: bool = False
+    citations_grounded: bool = True
     causal_chain: list[CausalLink] = Field(default_factory=list)
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     evidence: list[EvidenceRef] = Field(default_factory=list)

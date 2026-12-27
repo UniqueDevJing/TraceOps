@@ -8,6 +8,7 @@ from typing import Any
 
 from ..arena.scenarios import FaultScenario
 from ..models import ToolStep
+from ..providers.base import ArenaTelemetryProvider, TelemetryProvider
 from .budget import apply_output_budget
 
 READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -45,10 +46,18 @@ READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 class ReadOnlyToolbox:
-    """Executes strictly read-only observability queries against a scenario with hard budgeting."""
+    """Executes strictly read-only observability queries via a TelemetryProvider."""
 
-    def __init__(self, scenario: FaultScenario, *, max_output_chars: int = 2400) -> None:
-        self._scenario = scenario
+    def __init__(
+        self,
+        source: TelemetryProvider | FaultScenario,
+        *,
+        max_output_chars: int = 2400,
+    ) -> None:
+        if isinstance(source, FaultScenario):
+            self._provider: TelemetryProvider = ArenaTelemetryProvider(source)
+        else:
+            self._provider = source
         self._max_output_chars = max_output_chars
 
     @staticmethod
@@ -66,34 +75,24 @@ class ReadOnlyToolbox:
 
         if tool_name == "query_metrics":
             svc = args.get("service")
-            raw_data: Any = [
-                m for m in self._scenario.metrics if not svc or m.get("service") == svc
-            ]
-            anomalies = sum(1 for m in raw_data if m["anomaly"])
+            raw_data: Any = self._provider.query_metrics(service=svc)
+            anomalies = sum(1 for m in raw_data if m.get("anomaly"))
             summary = f"{len(raw_data)} metric series ({anomalies} anomalous)"
         elif tool_name == "search_logs":
             svc = args.get("service")
             lvl = args.get("level")
-            raw_data = [
-                log
-                for log in self._scenario.logs
-                if (not svc or log.get("service") == svc)
-                and (not lvl or log.get("level") == lvl)
-            ]
+            raw_data = self._provider.search_logs(service=svc, level=lvl)
             summary = f"{len(raw_data)} log lines matched"
         elif tool_name == "get_service_topology":
-            raw_data = [
-                {"caller": src, "callee": dst} for src, dst in self._scenario.topology_edges
-            ]
+            edges = self._provider.get_service_topology()
+            raw_data = [{"caller": src, "callee": dst} for src, dst in edges]
             summary = f"{len(raw_data)} dependency edges"
         elif tool_name == "get_traces":
-            raw_data = list(self._scenario.traces)
+            raw_data = self._provider.get_traces()
             summary = f"{len(raw_data)} trace spans"
         elif tool_name == "get_git_diffs":
             svc = args.get("service")
-            raw_data = [
-                g for g in self._scenario.git_diffs if not svc or g.get("service") == svc
-            ]
+            raw_data = self._provider.get_git_diffs(service=svc)
             summary = f"{len(raw_data)} recent commits"
         else:
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
