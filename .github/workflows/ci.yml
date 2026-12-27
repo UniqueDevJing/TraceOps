@@ -21,7 +21,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install locked dependencies
-        run: pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.txt -r requirements-dev.txt
+        run: |
+          pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.txt -r requirements-dev.txt
       - name: Lint
         run: ruff check src tests
       - name: Test
