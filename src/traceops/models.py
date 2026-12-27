@@ -58,6 +58,7 @@ class ToolStep(BaseModel):
     truncated: bool = False
     redacted_count: int = 0
     latency_ms: float = 0.0
+    health_status: Literal["ok", "empty", "truncated", "error", "schema_invalid"] = "ok"
     error: str | None = None
 
 
