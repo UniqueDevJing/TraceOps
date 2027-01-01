@@ -39,3 +39,20 @@ def verify_admin_token(request: Request) -> None:
     provided = auth_header[len("Bearer ") :].strip()
     if not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="Invalid Bearer admin token")
+
+
+def validate_production_security() -> None:
+    """Fail-closed startup guard when ``TRACEOPS_ENV`` is ``prod`` or ``production``."""
+    env = os.environ.get("TRACEOPS_ENV", "").strip().lower()
+    if env not in {"prod", "production"}:
+        return
+    missing = [
+        name
+        for name in ("TRACEOPS_WEBHOOK_SECRET", "TRACEOPS_ADMIN_TOKEN")
+        if not os.environ.get(name, "").strip()
+    ]
+    if missing:
+        raise RuntimeError(
+            "Production startup blocked: missing required security env var(s): "
+            + ", ".join(missing)
+        )
