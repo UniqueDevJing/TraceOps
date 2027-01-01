@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,11 +21,33 @@ from ..models import AuditEntry, Incident, RunMode
 from ..store.db import TraceOpsStore
 from ..store.runbook import RunbookStore
 from ..tools.mcp_tools import ReadOnlyToolbox
-from .auth import verify_admin_token, verify_webhook_signature
+from .auth import validate_production_security, verify_admin_token, verify_webhook_signature
+
+
+def close_stores() -> None:
+    """Gracefully close process-level SQLite connections."""
+    global _STORE, _RUNBOOKS
+    if _STORE is not None:
+        _STORE.close()
+        _STORE = None
+    if _RUNBOOKS is not None:
+        _RUNBOOKS.close()
+        _RUNBOOKS = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    validate_production_security()
+    try:
+        yield
+    finally:
+        close_stores()
+
 
 app = FastAPI(
     title="TraceOps",
     version="0.4.0",
+    lifespan=lifespan,
     description=(
         "Event-driven AI SRE incident investigation agent with alert correlation, "
         "TelemetryProvider abstraction, async SSE streaming, parallel hypothesis gathering, "
