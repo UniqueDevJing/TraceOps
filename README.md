@@ -31,6 +31,13 @@ traceops bench
 traceops serve --port 8000
 ```
 
+## Known Limitations & Scope
+
+- **Fault Arena (10 scenarios)** is a deterministic synthetic benchmark for regression testing; `top1_accuracy=1.0` in deterministic mode does not measure open-domain LLM generalization.
+- **`LiveTelemetryProvider`** currently enriches live webhook alerts via local Git commits (`TRACEOPS_GIT_REPO`) and alert payload derivation; live HTTP clients for Prometheus/Loki/Tempo are extension points.
+- **External MCP client (`tools/mcp_client.py`)** currently provides YAML config loading, read-only tool name policy filtering, and output budgeting/redaction; live stdio/SSE MCP transport execution is planned.
+- **Auth defaults**: Set `TRACEOPS_WEBHOOK_SECRET` and `TRACEOPS_ADMIN_TOKEN` before exposing the service beyond localhost.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -187,10 +187,12 @@ def _pick_root_cause_service(
 
 
 def verify_evidence_citations(summary: str, evidence: list[EvidenceRef]) -> bool:
-    """Return True if every ``ev-*`` identifier cited in summary exists in collected evidence."""
+    """Return True when cited ``ev-*`` IDs are valid and non-empty if evidence exists."""
     cited = set(_EVIDENCE_REF_RE.findall(summary))
+    if not evidence:
+        return not cited
     if not cited:
-        return True
+        return False
     known = {e.evidence_id for e in evidence}
     return cited.issubset(known)
 
@@ -298,6 +300,8 @@ def _build_evidence(
     for diff in git_diffs:
         diff_lines = str(diff.get("diff") or "").splitlines()
         first_line = diff_lines[0][:120] if diff_lines else ""
+        clean_title, _ = redact_secrets(str(diff.get("title") or ""))
+        clean_line, _ = redact_secrets(first_line)
         refs.append(
             EvidenceRef(
                 evidence_id=f"ev-{idx}",
@@ -305,7 +309,7 @@ def _build_evidence(
                 service=str(diff["service"]),
                 timestamp=str(diff.get("ts") or ""),
                 location=f"commit:{diff['sha']}",
-                excerpt=f"{diff['title']} | {first_line}",
+                excerpt=f"{clean_title} | {clean_line}",
                 signal_score=0.98,
             )
         )
@@ -439,11 +443,15 @@ async def investigate_incident(
                 e.evidence_id for e in evidence if e.service == hyp.suspect_service
             ]
 
+        key_ids = [
+            e.evidence_id for e in evidence if e.service == root_service
+        ][:3] or [e.evidence_id for e in evidence[:3]]
+        cite_clause = f" Evidence: {', '.join(key_ids)}." if key_ids else ""
         det_summary = (
             f"Root cause isolated to `{root_service}` ({category}). "
             f"Verified causal propagation={'YES' if causal_ok else 'NO'} "
-            f"across {len(causal_chain)} hop(s) to alerting service `{incident.service}`. "
-            f"Runbook: {active_provider.runbook_hint}"
+            f"across {len(causal_chain)} hop(s) to alerting service `{incident.service}`."
+            f"{cite_clause} Runbook: {active_provider.runbook_hint}"
         )
 
         execution_mode: ExecutionMode = "deterministic"
@@ -455,11 +463,16 @@ async def investigate_incident(
 
         if mode in ("auto", "llm"):
             ev_bundle = json.dumps(
-                {
-                    "metrics": metrics_txt[:600],
-                    "logs": logs_txt[:800],
-                    "git_diffs": diffs_txt[:500],
-                },
+                [
+                    {
+                        "evidence_id": e.evidence_id,
+                        "kind": e.kind,
+                        "service": e.service,
+                        "location": e.location,
+                        "excerpt": e.excerpt,
+                    }
+                    for e in evidence[:12]
+                ],
                 ensure_ascii=False,
             )
             try:

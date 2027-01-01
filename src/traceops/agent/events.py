@@ -13,7 +13,8 @@ from ..models import utc_now_iso
 class InvestigationEventBus:
     """Stores per-incident lifecycle events and pushes live updates to SSE subscribers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_incidents: int = 200) -> None:
+        self._max_incidents = max(1, max_incidents)
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
 
@@ -24,6 +25,9 @@ class InvestigationEventBus:
             "ts": utc_now_iso(),
             "data": data,
         }
+        if incident_id not in self._history and len(self._history) >= self._max_incidents:
+            oldest_key = next(iter(self._history))
+            self._history.pop(oldest_key, None)
         self._history.setdefault(incident_id, []).append(event)
         for queue in list(self._subscribers.get(incident_id, [])):
             queue.put_nowait(event)

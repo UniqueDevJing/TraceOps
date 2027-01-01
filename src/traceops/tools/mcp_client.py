@@ -12,8 +12,9 @@ from pydantic import BaseModel, Field
 from ..tools.budget import apply_output_budget
 
 _MUTATING_TOKEN_RE = re.compile(
-    r"(?:^|[_-])(delete|del|remove|patch|apply|exec|shell|restart|reboot|scale|"
-    r"drop|write|update|create|modify|kill|rollback|terminate|put|post|mutate)(?:$|[_-])",
+    r"(?:^|[_-])(delete|del|remove|patch|apply|exec|execute|shell|cmd|command|run|"
+    r"restart|reboot|scale|drop|write|update|create|modify|kill|rollback|terminate|"
+    r"put|post|mutate|sql|purge|reset|send|invoke|trigger|deploy)(?:$|[_-])",
     re.IGNORECASE,
 )
 
